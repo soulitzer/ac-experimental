@@ -236,6 +236,7 @@ class Node:
 
         out = self.out[idx]
         self.nb_users[idx] -= 1
+        assert self.nb_users[idx] >= 0
         if self.nb_users[idx] == 0:
             self.out[idx] = None
 
@@ -254,9 +255,10 @@ class Node:
 
     # See Note [AC Node use-count tracking to clear cached tensors sooner]
     def incref(self, idx):
-        # TODO: have some test to check for leaks?
-        if all(v is None for v in self.out.values()):
+        if all(v is None for v in self.out.values()) and sum(self.nb_users.values()) == 0:
             tree_map_only(NodeOutput, incref, self.args)
+        # else:
+        #     assert all(v is None for v in self.out.values())
         self.nb_users[idx] = self.nb_users.get(idx, 0) + 1
 
 

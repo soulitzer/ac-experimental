@@ -801,6 +801,87 @@ class GraphModule(torch.nn.Module):
             torch.rand(10, 10)
 
 
+    def test_peak_memory_parity(self):
+        from torch.utils.checkpoint import checkpoint as utils_checkpoint
+        from torch.utils.checkpoint import (
+            CheckpointPolicy,
+            create_selective_checkpoint_contexts,
+        )
+
+        if not torch.cuda.is_available():
+            raise unittest.SkipTest("CUDA is unavailable")
+
+        def get_peak_mem(f):
+            def run():
+                a = torch.rand(512, 512, device="cuda", requires_grad=True)
+                b = torch.rand(512, 512, device="cuda", requires_grad=True)
+                out = f(a, b)
+                out.sum().backward()
+            run()
+            start_mem = torch.cuda.memory_stats()["requested_bytes.all.current"]
+            torch.cuda.reset_peak_memory_stats()
+            run()
+            peak_mem = torch.cuda.memory_stats()["requested_bytes.all.peak"]
+            torch.cuda.reset_peak_memory_stats()
+            return (peak_mem - start_mem) / (4 * 512 * 512)
+
+        def fn0(a, b):
+            return a.sin() * b.sin()
+
+        def fn1(a, b):
+            return (a.sin() @ b.cos()).exp()
+
+        def fn2(a, b):
+            return (a + b * 2 @ b).sin() @ a
+
+        def save_mm_policy(ctx, func, *args, **kwargs):
+            return (
+                CheckpointPolicy.MUST_SAVE
+                if func is torch.ops.aten.mm.default
+                else CheckpointPolicy.PREFER_RECOMPUTE
+            )
+
+        def save_mm_policy1(ctx, out, func, *args, **kwargs):
+            return (
+                CheckpointPolicy.MUST_SAVE
+                if func is torch.ops.aten.mm.default
+                else CheckpointPolicy.PREFER_RECOMPUTE
+            )
+
+        def selective_checkpointing_context_fn():
+            return create_selective_checkpoint_contexts(save_mm_policy)
+
+        def wrap_with_utils_checkpoint(fn, use_sac=False):
+            def wrapper(*args, **kwargs):
+                if use_sac:
+                    return utils_checkpoint(fn, *args, **kwargs, context_fn=selective_checkpointing_context_fn, use_reentrant=False)
+                else:
+                    return utils_checkpoint(fn, *args, **kwargs, use_reentrant=False)
+            return wrapper
+
+        def wrap_with_ac(fn, use_sac=False):
+            def wrapper(*args, **kwargs):
+                if use_sac:
+                    return apply_ac_policy_fn(fn, *args, **kwargs, policy_fn=save_mm_policy1)
+                else:
+                    return apply_ac_policy_fn(fn, *args, **kwargs)
+            return wrapper
+
+        fns = [
+            fn0,
+            fn1,
+            fn2,
+        ]
+
+        for i, fn in enumerate(fns):
+            for use_sac in (True, False):
+                acv1 = get_peak_mem(wrap_with_utils_checkpoint(fn, use_sac=use_sac))
+                acv2 = get_peak_mem(wrap_with_ac(fn, use_sac=use_sac))
+                self.assertTrue(acv1 >= acv2)
+
+
+    # TODO: Add a case where the graph is disconnected and we need to send an extra decref through
+
     # Test multi-output non-optimality
     # Test Nested subclasses
 
